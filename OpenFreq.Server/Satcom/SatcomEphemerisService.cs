@@ -37,15 +37,28 @@ public sealed class SatcomEphemerisService : IDisposable
     private readonly ConcurrentDictionary<string, SatcomSatellitePosition> _positions = new();
     private readonly Dictionary<string, CachingRemoteTleProvider> _tleProviders = new();
     private readonly Dictionary<string, DateTime> _lastGoodPropagationUtc = new();
-    private readonly Dictionary<string, DateTime> _lastFailedFetchUtc = new();
+    private readonly Dictionary<string, Tle> _lastTle = new();  // newest elements per satellite (fetched or disk cache)
+    private readonly HashSet<string> _staticFallbackLogged = new();
     private Timer? _timer;
+    private int _passRunning;
 
     /// <summary>CachingRemoteTleProvider.GetTle re-attempts a live network fetch on every call
     /// once its own on-disk-cache-freshness window (MaxAge) has passed, and never advances its
-    /// internal LastRefresh on failure -- so with no throttling here, an unreachable CelesTrak
-    /// would otherwise be retried (and logged) on literally every propagation tick forever. See
-    /// PropagateLiveTle.</summary>
+    /// internal LastRefresh on failure, and a fetch blocks for the whole connect timeout (~21 s
+    /// when CelesTrak is unreachable). Server 2026-11-14/15: with the timer firing every second
+    /// and passes overlapping, each of 11 satellites was fetched and logged (with a stack trace)
+    /// about once a second for 21 h -- 99.6% of a 1 GB log, and ~100 thread-pool threads blocked
+    /// at any time. Now: one pass at a time (_passRunning), and one network-wide backoff after a
+    /// failed fetch (the network is shared, so all satellites wait) that doubles per failure from
+    /// FailedFetchRetryBackoff up to MaxFetchRetryBackoff. Positions keep moving meanwhile, from
+    /// the last elements (_lastTle).</summary>
     private static readonly TimeSpan FailedFetchRetryBackoff = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MaxFetchRetryBackoff = TimeSpan.FromMinutes(30);
+    private DateTime _fetchBackoffUntilUtc = DateTime.MinValue;
+    private int _fetchFailureStreak;
+
+    /// <summary>Tests only: replaces the CelesTrak fetch (satellite id, NORAD id -> elements; throw to fail).</summary>
+    internal Func<string, int, Tle>? FetchOverride { get; set; }
 
     public SatcomEphemerisService(IReadOnlyList<SatcomSatelliteDefinition> catalog, SatcomServerConfig config,
         ILogger logger)
@@ -94,8 +107,11 @@ public sealed class SatcomEphemerisService : IDisposable
 
     private void SafePropagateAll()
     {
+        // A pass can block for minutes on an unreachable CelesTrak; the timer must not start more on top of it.
+        if (Interlocked.Exchange(ref _passRunning, 1) == 1) return;
         try { PropagateAll(); }
         catch (Exception ex) { _logger.LogError(ex, "SATCOM: unhandled error during ephemeris propagation tick"); }
+        finally { Volatile.Write(ref _passRunning, 0); }
     }
 
     /// <summary>Runs one propagation pass synchronously -- public so tests can drive deterministic
@@ -128,41 +144,53 @@ public sealed class SatcomEphemerisService : IDisposable
             return;
         }
 
-        if (_lastFailedFetchUtc.TryGetValue(sat.Id, out var lastFailure) &&
-            nowUtc - lastFailure < FailedFetchRetryBackoff)
+        if (nowUtc < _fetchBackoffUntilUtc)
         {
-            // Still backing off after a recent fetch failure -- whatever _positions already
-            // holds (last-known-good marked stale, or the disk-cache fallback below) stays as-is
-            // until the backoff elapses, instead of hammering CelesTrak and this log every tick.
+            // Backing off after a failed fetch: no network, but the satellite still moves, from the elements we
+            // have (an earlier fetch, else the on-disk cache), marked stale.
+            if (_lastTle.TryGetValue(sat.Id, out var known)) SetFromTle(sat, known, nowUtc, nowUnixMs, stale: true);
+            else if (!_positions.ContainsKey(sat.Id) && !TryPropagateFromDiskCache(sat, noradId, nowUtc, nowUnixMs))
+                FallBackToStatic(sat, nowUnixMs, "CelesTrak unreachable and no cached elements");
             return;
+        }
+
+        Tle fetched;
+        try
+        {
+            fetched = FetchOverride != null ? FetchOverride(sat.Id, noradId) : provider.GetTle(noradId);
+        }
+        catch (Exception ex)
+        {
+            NoteFetchFailure(ex, nowUtc);
+            if (_lastTle.TryGetValue(sat.Id, out var known)) SetFromTle(sat, known, nowUtc, nowUnixMs, stale: true);
+            else if (!TryPropagateFromDiskCache(sat, noradId, nowUtc, nowUnixMs))
+                FallBackToStatic(sat, nowUnixMs, $"no usable cached elements ({ex.GetBaseException().Message})");
+            return;
+        }
+
+        if (_fetchFailureStreak > 0)
+        {
+            _logger.LogInformation("SATCOM: CelesTrak reachable again after {Failures} failed fetch(es)", _fetchFailureStreak);
+            _fetchFailureStreak = 0;
         }
 
         try
         {
-            var tle = provider.GetTle(noradId);
-            var eci = new Sgp4(tle).FindPosition(nowUtc);
-            var geo = eci.ToGeodetic();
-
-            _positions[sat.Id] = new SatcomSatellitePosition(
-                sat.Id, geo.Latitude.Degrees, geo.Longitude.Degrees, geo.Altitude * 1000.0,
-                nowUnixMs, IsStale: false);
+            _lastTle[sat.Id] = fetched;
+            SetFromTle(sat, fetched, nowUtc, nowUnixMs, stale: false);
             _lastGoodPropagationUtc[sat.Id] = nowUtc;
-            _lastFailedFetchUtc.Remove(sat.Id);
         }
         catch (Exception ex)
         {
-            _lastFailedFetchUtc[sat.Id] = nowUtc;
-
             var lastGood = _lastGoodPropagationUtc.GetValueOrDefault(sat.Id, DateTime.MinValue);
             var staleFor = nowUtc - lastGood;
 
             if (_positions.TryGetValue(sat.Id, out var lastPosition) && staleFor < TimeSpan.FromHours(24))
             {
                 // Keep the last known good position (marked stale) rather than snapping to a
-                // fallback -- a satellite that briefly failed to fetch/propagate shouldn't visibly
-                // teleport for a transient CelesTrak hiccup.
+                // fallback -- a satellite that failed to propagate shouldn't visibly teleport.
                 _positions[sat.Id] = lastPosition with { IsStale = true };
-                _logger.LogWarning(ex, "SATCOM: LiveTle propagation failed for {SatelliteId}, using last-known position (stale {StaleFor})",
+                _logger.LogDebug(ex, "SATCOM: propagation failed for {SatelliteId}, using last-known position (stale {StaleFor})",
                     sat.Id, staleFor);
             }
             else if (TryPropagateFromDiskCache(sat, noradId, nowUtc, nowUnixMs))
@@ -175,7 +203,7 @@ public sealed class SatcomEphemerisService : IDisposable
                 // even though the cached elements (whatever their age) are almost always a far
                 // better estimate than the satellite definition's placeholder Static* fields. So
                 // we read the same file ourselves here, independent of that freshness window.
-                _logger.LogWarning(ex, "SATCOM: LiveTle propagation failed for {SatelliteId} with no in-memory position yet; " +
+                _logger.LogDebug(ex, "SATCOM: propagation failed for {SatelliteId} with no in-memory position yet; " +
                     "using the on-disk TLE cache instead of a static fallback", sat.Id);
             }
             else
@@ -183,6 +211,30 @@ public sealed class SatcomEphemerisService : IDisposable
                 FallBackToStatic(sat, nowUnixMs, $"propagation failed and no usable cached position ({ex.Message})");
             }
         }
+    }
+
+    /// <summary>A CelesTrak fetch failed: back off all fetches (doubling per failure, capped) and say so once per
+    /// outage, without the stack trace; later failures of the same outage go to Debug.</summary>
+    private void NoteFetchFailure(Exception ex, DateTime nowUtc)
+    {
+        _fetchFailureStreak++;
+        var backoff = TimeSpan.FromTicks(Math.Min(MaxFetchRetryBackoff.Ticks,
+            FailedFetchRetryBackoff.Ticks << Math.Min(_fetchFailureStreak - 1, 16)));
+        _fetchBackoffUntilUtc = nowUtc + backoff;
+        if (_fetchFailureStreak == 1)
+            _logger.LogWarning("SATCOM: CelesTrak fetch failed ({Reason}); satellites move on cached elements, " +
+                               "retrying with backoff up to {MaxMinutes} min", ex.GetBaseException().Message,
+                MaxFetchRetryBackoff.TotalMinutes);
+        else
+            _logger.LogDebug("SATCOM: CelesTrak fetch failed again ({Failures} in a row, next try in {Backoff})",
+                _fetchFailureStreak, backoff);
+    }
+
+    private void SetFromTle(SatcomSatelliteDefinition sat, Tle tle, DateTime nowUtc, long nowUnixMs, bool stale)
+    {
+        var geo = new Sgp4(tle).FindPosition(nowUtc).ToGeodetic();
+        _positions[sat.Id] = new SatcomSatellitePosition(
+            sat.Id, geo.Latitude.Degrees, geo.Longitude.Degrees, geo.Altitude * 1000.0, nowUnixMs, IsStale: stale);
     }
 
     /// <summary>Reads and propagates from CachingRemoteTleProvider's own on-disk cache file
@@ -204,12 +256,8 @@ public sealed class SatcomEphemerisService : IDisposable
                 .FirstOrDefault(t => (int)t.NoradNumber == noradId);
             if (tle == null) return false;
 
-            var eci = new Sgp4(tle).FindPosition(nowUtc);
-            var geo = eci.ToGeodetic();
-
-            _positions[sat.Id] = new SatcomSatellitePosition(
-                sat.Id, geo.Latitude.Degrees, geo.Longitude.Degrees, geo.Altitude * 1000.0,
-                nowUnixMs, IsStale: true);
+            SetFromTle(sat, tle, nowUtc, nowUnixMs, stale: true);
+            _lastTle[sat.Id] = tle;  // later ticks of an outage propagate from it without reading the file again
             return true;
         }
         catch (Exception ex)
@@ -221,7 +269,9 @@ public sealed class SatcomEphemerisService : IDisposable
 
     private void FallBackToStatic(SatcomSatelliteDefinition sat, long nowUnixMs, string reason)
     {
-        _logger.LogWarning("SATCOM: {SatelliteId} falling back to static position ({Reason})", sat.Id, reason);
+        // once per satellite: this runs every tick for as long as the cause lasts
+        if (_staticFallbackLogged.Add(sat.Id))
+            _logger.LogWarning("SATCOM: {SatelliteId} falling back to static position ({Reason})", sat.Id, reason);
         _positions[sat.Id] = new SatcomSatellitePosition(
             sat.Id, 0.0, sat.StaticLongitudeDeg, sat.StaticAltitudeMeters, nowUnixMs, IsStale: true);
     }

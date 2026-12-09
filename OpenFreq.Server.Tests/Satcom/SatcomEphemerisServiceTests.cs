@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenFreq.Common.Satcom;
 using OpenFreqServer.Satcom;
@@ -126,5 +127,57 @@ public class SatcomEphemerisServiceTests
         Assert.NotNull(pos);
         Assert.Equal(77.0, pos.Value.LongitudeDeg, 3);
         Assert.True(pos.Value.IsStale); // fallback is explicitly marked stale, not presented as live
+    }
+    private sealed class CountingLogger : ILogger
+    {
+        public int Warnings;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= LogLevel.Warning) Warnings++;
+        }
+    }
+
+    [Fact]
+    public void UnreachableCelesTrak_IsTriedOnceThenBacksOffForAllSatellitesWithOneWarning()
+    {
+        // Server 2026-11-14/15: CelesTrak unreachable, and every satellite was fetched and logged with a stack
+        // trace about once a second for 21 h (99.6% of a 1 GB log). One failed fetch must back off every
+        // satellite, say so once, and keep them positioned from the cached elements.
+        const int noradId = 22563;
+        var dir = Path.Combine(Path.GetTempPath(), "openfreq-satcom-test-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, $"sat_{noradId}.tle"),
+            "2026-08-23 08:06:37Z\n" +
+            "UFO 1 (USA 98)\n" +
+            "1 22563U 93015A   26234.46605948 -.00000137  00000+0  00000+0 0  9995\n" +
+            "2 22563  25.9646  71.2773 0001879 273.9621  81.4770  0.99250589125354\n");
+        var catalog = new[]
+        {
+            new SatcomSatelliteDefinition { Id = "ufo-1", DisplayName = "UFO 1", EphemerisMode = SatcomEphemerisMode.LiveTle, NoradId = noradId },
+            new SatcomSatelliteDefinition { Id = "ufo-1b", DisplayName = "UFO 1 again", EphemerisMode = SatcomEphemerisMode.LiveTle, NoradId = noradId }
+        };
+        var logger = new CountingLogger();
+        var service = new SatcomEphemerisService(catalog, TestConfig(dir), logger);
+        var fetches = 0;
+        service.FetchOverride = (_, _) =>
+        {
+            fetches++;
+            throw new HttpRequestException("celestrak.org:443 unreachable");
+        };
+
+        for (var i = 0; i < 20; i++) service.PropagateAll();
+
+        Assert.Equal(1, fetches);
+        Assert.Equal(1, logger.Warnings);
+        foreach (var id in new[] { "ufo-1", "ufo-1b" })
+        {
+            var pos = service.GetPosition(id);
+            Assert.NotNull(pos);
+            Assert.True(pos.Value.IsStale);
+            Assert.NotEqual(0.0, pos.Value.LongitudeDeg); // from the cached elements, not the static placeholder
+        }
     }
 }

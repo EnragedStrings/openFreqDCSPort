@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OpenFreq.Client.NativeMethods;
 using OpenFreq.Common;
+using OpenFreq.Common.Logging;
 using OpenFreq.Common.Updates;
 using OpenFreqClient.Services;
 using Serilog;
@@ -83,7 +84,8 @@ sealed class Program
         var logsDirectory = AppDataPaths.ClientLogDirectory;
         Directory.CreateDirectory(logsDirectory);
 
-        var logFile = Path.Combine(logsDirectory, $"openfreq-client-{DateTime.Now:yyyy-MM-dd}.log");
+        LogFiles.DeleteLegacyLogs(logsDirectory, "openfreq-client-", DateTime.UtcNow);
+        var logFile = LogFiles.RollingPath(logsDirectory, "openfreq-client-"); // the sink adds the date
 
 #if DEBUG
         Log.Logger = new LoggerConfiguration()
@@ -100,11 +102,11 @@ sealed class Program
             // Outputs the Physics Calculations
             .MinimumLevel.Override("OpenFreqAudio.FastPathAudioSim", LogEventLevel.Warning)
 
-            // Outputs the packet timings (playback queue)
-            .MinimumLevel.Override("OpenFreq.Common.RtpAudioReceiver", LogEventLevel.Debug)
-
-            // Outputs the RTP receiver
-            .MinimumLevel.Override("OpenFreq.Common.RtpSourceContext", LogEventLevel.Debug)
+            // Per-packet RTP tracing ([RTPTRACE], several lines per 20 ms packet: tens of MB a session).
+            // Set these to Debug while chasing an audio-path problem.
+            .MinimumLevel.Override("OpenFreq.Common.RtpAudioReceiver", LogEventLevel.Information)
+            .MinimumLevel.Override("OpenFreq.Common.RtpSourceContext", LogEventLevel.Information)
+            .MinimumLevel.Override("OpenFreq.Common.RtpJitterBuffer", LogEventLevel.Information)
 
 
             .Enrich.FromLogContext()
@@ -113,7 +115,10 @@ sealed class Program
                 logFile,
                 outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [{SourceContext}] {Message:lj}{NewLine}{Exception}",
                 rollingInterval: RollingInterval.Day,
-                retainedFileCountLimit: 30,
+                fileSizeLimitBytes: LogFiles.FileSizeLimitBytes,
+                rollOnFileSizeLimit: true,
+                retainedFileCountLimit: LogFiles.RetainedFileCountLimit,
+                retainedFileTimeLimit: LogFiles.RetainedFileTimeLimit,
                 shared: true)
             .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss.fff} {Level:u3}] [{SourceContext}] {Message:lj}{NewLine}{Exception}")
             .CreateLogger();
@@ -128,7 +133,10 @@ sealed class Program
                 logFile,
                 outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [{SourceContext}] {Message:lj}{NewLine}{Exception}",
                 rollingInterval: RollingInterval.Day,
-                retainedFileCountLimit: 30,
+                fileSizeLimitBytes: LogFiles.FileSizeLimitBytes,
+                rollOnFileSizeLimit: true,
+                retainedFileCountLimit: LogFiles.RetainedFileCountLimit,
+                retainedFileTimeLimit: LogFiles.RetainedFileTimeLimit,
                 shared: true)
             .CreateLogger();
 #endif

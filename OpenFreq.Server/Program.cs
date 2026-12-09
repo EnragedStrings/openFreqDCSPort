@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using OpenFreq.Common;
+using OpenFreq.Common.Logging;
 using OpenFreq.Common.Updates;
 using OpenFreqServer.SrsBridge;
 using Serilog;
@@ -32,7 +33,8 @@ static class Program
         var logsDirectory = Path.Combine(baseDirectory, "logs");
         Directory.CreateDirectory(logsDirectory);
 
-        var logFile = Path.Combine(logsDirectory, $"openfreq-{DateTime.Now:yyyy-MM-dd}.log");
+        LogFiles.DeleteLegacyLogs(logsDirectory, "openfreq-", DateTime.UtcNow);
+        var logFile = LogFiles.RollingPath(logsDirectory, "openfreq-"); // the sink adds the date: openfreq-20261209.log
 
         var loggerConfiguration = new LoggerConfiguration()
 #if DEBUG
@@ -49,7 +51,10 @@ static class Program
                 outputTemplate:
                 "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [{SourceContext}] {Message:lj}{NewLine}{Exception}",
                 rollingInterval: RollingInterval.Day,
-                retainedFileCountLimit: 30,
+                fileSizeLimitBytes: LogFiles.FileSizeLimitBytes,
+                rollOnFileSizeLimit: true,
+                retainedFileCountLimit: LogFiles.RetainedFileCountLimit,
+                retainedFileTimeLimit: LogFiles.RetainedFileTimeLimit,
                 shared: true);
 
         if (headlessMode)

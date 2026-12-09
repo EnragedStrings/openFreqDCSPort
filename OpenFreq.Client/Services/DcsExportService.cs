@@ -44,6 +44,7 @@ public sealed class DcsExportService(ILogger<DcsExportService> logger) : IDcsExp
     private Task? _receiveTask;
     private Task? _watchdogTask;
     private UdpClient? _udpClient;
+    private int _receiveFailureStreak; // receive loop only
     private ServiceState _state = ServiceState.Stopped;
     private DcsVector3? _position;
     private DcsVector3? _velocity;
@@ -355,6 +356,13 @@ public sealed class DcsExportService(ILogger<DcsExportService> logger) : IDcsExp
         try
         {
             _udpClient = new UdpClient(new IPEndPoint(IPAddress.Loopback, UdpPort));
+            // This socket also sends LOS requests to DCS. When DCS isn't listening, Windows turns the ICMP port
+            // unreachable into WSAECONNRESET (10054) on the next receive (MS KB263823): turn that off.
+            if (OperatingSystem.IsWindows())
+            {
+                const int sioUdpConnReset = -1744830452;
+                _udpClient.Client.IOControl((IOControlCode)sioUdpConnReset, [0], null);
+            }
             _receiveTask = Task.Run(() => ReceiveLoopAsync(_cts.Token));
             _watchdogTask = Task.Run(() => WatchdogLoopAsync(_cts.Token));
             ListenerError = null;
@@ -464,10 +472,25 @@ public sealed class DcsExportService(ILogger<DcsExportService> logger) : IDcsExp
             {
                 break;
             }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
+            {
+                // A LOS request reached no DCS listener (should be off, see Start): nothing to log.
+            }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Failed to process DCS export packet");
+                // One bad packet type can repeat many times a second: log the first of a run with its stack trace,
+                // then only a count.
+                if (++_receiveFailureStreak == 1)
+                    logger.LogWarning(ex, "Failed to process DCS export packet");
+                else if (_receiveFailureStreak % 1000 == 0)
+                    logger.LogWarning("Failed to process DCS export packet ({Count} in a row): {Message}",
+                        _receiveFailureStreak, ex.Message);
+                continue;
             }
+
+            if (_receiveFailureStreak > 1)
+                logger.LogInformation("DCS export packets processing again after {Count} failures", _receiveFailureStreak);
+            _receiveFailureStreak = 0;
         }
     }
 

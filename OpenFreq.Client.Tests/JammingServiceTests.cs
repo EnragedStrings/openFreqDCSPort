@@ -162,6 +162,25 @@ public class JammingServiceTests
     }
 
     [Fact]
+    public async Task LeavingAJammedFrequency_ClearsItsPlaybackInterference()
+    {
+        // Playback keeps the (frequency, slot) entry after leaving; tuning back reuses its jammer list. Leaving must
+        // clear it, or the old jamming plays again on return even after the jammer has gone.
+        var (h, jamming) = await DcsReceiverAsync();
+        SendCatalog(h, Entry(R934b()));
+        jamming.Tick();
+        Assert.Single(_pushed[^1].List);
+
+        await h.Service.LeaveFrequencyAsync(Freq, Slot);
+        jamming.Tick();
+
+        var (freq, slot, list) = _pushed[^1];
+        Assert.Equal(Freq, freq);
+        Assert.Equal(Slot, slot);
+        Assert.Empty(list);
+    }
+
+    [Fact]
     public async Task InactiveJammer_GivesNothing()
     {
         var (h, jamming) = await DcsReceiverAsync();

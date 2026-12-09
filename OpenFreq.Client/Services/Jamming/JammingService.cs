@@ -195,11 +195,17 @@ public sealed class JammingService : IJammingService
                 PublishStatus(slot, contributions, catalog);
             }
 
-            // Slots that went away: drop their state and clear the badge.
+            // Slots that went away: drop their state and clear the badge. Playback keeps the (frequency, slot)
+            // entry and reuses its jammer list when the radio tunes back, so clear that too.
+            foreach (var key in _slotsWithInterference.Where(k => !seen.Contains(k)).ToList())
+            {
+                _slotsWithInterference.Remove(key);
+                _openFreq.SetSlotInterference(key.Item1, key.Item2, []);
+            }
+
             foreach (var key in _status.Keys.Where(k => !seen.Contains(k)).ToList())
             {
                 _status.TryRemove(key, out _);
-                _slotsWithInterference.Remove(key);
                 WeakReferenceMessenger.Default.Send(new JammingStatusMessage(key.FrequencyKhz, key.SlotId, null, 0,
                     null, false));
             }

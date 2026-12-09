@@ -91,6 +91,37 @@ public class OpenFreqServiceTests
     }
 
     [Fact]
+    public async Task ChangingFrequency_KeepsTheSlotsVolumeAndPan()
+    {
+        var h = new ServiceHarness();
+        await h.InitializeAuthenticatedAsync();
+        var slot = Guid.NewGuid();
+        const int newFreq = Freq + 1000;
+
+        await h.Service.JoinFrequencyAsync(Freq, slot, ServiceHarness.NewRadioStation());
+        h.Service.SetVolume(Freq, slot, 0.3f);
+        h.Service.SetPan(Freq, slot, -50);
+        await h.Service.LeaveFrequencyAsync(Freq, slot);
+        await h.Service.JoinFrequencyAsync(newFreq, slot, ServiceHarness.NewRadioStation());
+
+        h.Playback.Received(1).SetFrequencyVolume(newFreq, slot, 0.3f);
+        h.Playback.Received(1).SetFrequencyPan(newFreq, slot, -50);
+    }
+
+    [Fact]
+    public async Task JoiningWithNoVolumeSet_LeavesPlaybackDefaults()
+    {
+        var h = new ServiceHarness();
+        await h.InitializeAuthenticatedAsync();
+        var slot = Guid.NewGuid();
+
+        await h.Service.JoinFrequencyAsync(Freq, slot, ServiceHarness.NewRadioStation());
+
+        h.Playback.DidNotReceive().SetFrequencyVolume(Arg.Any<int>(), Arg.Any<Guid>(), Arg.Any<float>());
+        h.Playback.DidNotReceive().SetFrequencyPan(Arg.Any<int>(), Arg.Any<Guid>(), Arg.Any<int>());
+    }
+
+    [Fact]
     public async Task JoinFrequency_NotAuthenticated_IsNoOp()
     {
         var h = new ServiceHarness();

@@ -968,6 +968,12 @@ public class OpenFreqService : IOpenFreqService
         if (!isObserver) SetOwnVoiceStation(radioStationData, frequencyKhz, onlyIfUnset: true);
         _signalStrengthTracker.SetSquelchState(frequencyKhz, false);
         _playbackService?.TuneFrequency(frequencyKhz, slotId);
+        // Playback keeps volume and pan per (frequency, slot), and a new frequency starts at full volume, centred.
+        // The radio's knob and pan belong to the slot, so they follow it to the new frequency.
+        if (_slotVolumes.TryGetValue(slotId, out var volume))
+            _playbackService?.SetFrequencyVolume(frequencyKhz, slotId, volume);
+        if (_slotPans.TryGetValue(slotId, out var pan))
+            _playbackService?.SetFrequencyPan(frequencyKhz, slotId, pan);
 
         if (isFirstSlot)
         {
@@ -1269,13 +1275,19 @@ public class OpenFreqService : IOpenFreqService
         await _client.SetDisplayNameAsync(newDisplayName);
     }
 
+    // Each slot's last volume and pan, re-applied when the slot joins another frequency (JoinFrequencyInternalAsync).
+    private readonly ConcurrentDictionary<Guid, float> _slotVolumes = new();
+    private readonly ConcurrentDictionary<Guid, int> _slotPans = new();
+
     public void SetVolume(int frequencyKhz, Guid slotId, float volumeValue)
     {
+        if (float.IsFinite(volumeValue)) _slotVolumes[slotId] = volumeValue;
         _playbackService?.SetFrequencyVolume(frequencyKhz, slotId, volumeValue);
     }
 
     public void SetPan(int frequencyKhz, Guid slotId, int pan)
     {
+        _slotPans[slotId] = pan;
         _playbackService?.SetFrequencyPan(frequencyKhz, slotId, pan);
     }
 

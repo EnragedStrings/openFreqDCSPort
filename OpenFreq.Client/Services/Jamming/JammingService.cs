@@ -107,6 +107,7 @@ public sealed class JammingService : IJammingService
         _logger = logger;
         _clock = clock;
         _openFreq.JammerCatalogReceived += OnJammerCatalogReceived;
+        _openFreq.ConnectionStateChanged += OnConnectionStateChanged;
     }
 
     public IReadOnlyList<JammerCatalogEntryDto> Catalog => _catalog;
@@ -134,6 +135,7 @@ public sealed class JammingService : IJammingService
     {
         Stop();
         _openFreq.JammerCatalogReceived -= OnJammerCatalogReceived;
+        _openFreq.ConnectionStateChanged -= OnConnectionStateChanged;
     }
 
     private async Task RunAsync(CancellationToken ct)
@@ -160,6 +162,17 @@ public sealed class JammingService : IJammingService
     }
 
     private void OnJammerCatalogReceived(object? sender, JammerCatalogEventArgs e) => ApplyCatalog(e.Message.Jammers);
+
+    /// <summary>
+    /// The catalog is the server's: without a connection there are no jammers. A dropped connection goes straight
+    /// to Connecting (auto-reconnect) with the radios still tuned, so clear on that too, not only on Disconnected.
+    /// The server sends the catalog again on connect.
+    /// </summary>
+    private void OnConnectionStateChanged(object? sender, ConnectionStateChangedEventArgs e)
+    {
+        if (e.State is ConnectionState.Connecting or ConnectionState.Disconnected)
+            ApplyCatalog([]);
+    }
 
     /// <summary>Replaces the catalog (positions may have changed, so cached paths go too).</summary>
     internal void ApplyCatalog(IReadOnlyList<JammerCatalogEntryDto> catalog)

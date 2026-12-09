@@ -180,6 +180,23 @@ public class JammingServiceTests
         Assert.Empty(list);
     }
 
+    [Theory]
+    [InlineData(ConnectionState.Connecting)] // auto-reconnect: radios stay tuned, no Disconnected first
+    [InlineData(ConnectionState.Disconnected)]
+    public async Task LosingTheServer_SilencesItsJammers(ConnectionState state)
+    {
+        var (h, jamming) = await DcsReceiverAsync();
+        SendCatalog(h, Entry(R934b()));
+        jamming.Tick();
+        Assert.Single(_pushed[^1].List);
+
+        h.Client.ConnectionStateChanged += Raise.EventWith(h.Client, new ConnectionStateChangedEventArgs(state));
+        jamming.Tick();
+
+        Assert.Empty(jamming.Catalog);
+        Assert.Empty(_pushed[^1].List);
+    }
+
     [Fact]
     public async Task InactiveJammer_GivesNothing()
     {

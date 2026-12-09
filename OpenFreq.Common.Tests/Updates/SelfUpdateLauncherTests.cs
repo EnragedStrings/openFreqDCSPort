@@ -27,16 +27,33 @@ public class SelfUpdateLauncherTests : IDisposable
         return p.Id;
     }
 
+    // The new "executable" records each launch (with its arguments) next to itself, so a relaunch can be seen.
+    private const string NewApp = "@echo [%*]> \"%~dp0relaunched.txt\"\r\n@exit /b 0\r\nREM new\r\n";
+
     private (string current, string staged, string status) Setup()
     {
         var current = Path.Combine(_dir, "app.cmd");
-        var staged = Path.Combine(_dir, "staged.cmd");
+        var stagedDir = Path.Combine(_dir, "staging", "9.9.9");
+        Directory.CreateDirectory(stagedDir);
+        var staged = Path.Combine(stagedDir, "app.cmd");
         var status = Path.Combine(_dir, "status");
         Directory.CreateDirectory(status);
         File.WriteAllText(current, "@exit /b 0\r\nREM old\r\n");
-        File.WriteAllText(staged, "@exit /b 0\r\nREM new\r\n");
+        File.WriteAllText(staged, NewApp);
         File.WriteAllText(Path.Combine(status, SelfUpdateStager.AppliedMarkerFileName), "{}");
         return (current, staged, status);
+    }
+
+    private string? WaitForRelaunch()
+    {
+        var marker = Path.Combine(_dir, "relaunched.txt");
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < TimeSpan.FromSeconds(15))
+        {
+            try { if (File.Exists(marker)) return File.ReadAllText(marker).Trim(); } catch (IOException) { }
+            Thread.Sleep(100);
+        }
+        return null;
     }
 
     private void RunScript(string script)
@@ -95,5 +112,51 @@ public class SelfUpdateLauncherTests : IDisposable
             other.Kill();
             other.WaitForExit();
         }
+    }
+
+    [Fact]
+    public void Swap_WithNoArguments_RelaunchesTheApp()
+    {
+        // 2026-11-24: "-ArgumentList @()" is rejected by Windows PowerShell, so an app started without arguments
+        // (the normal case) was updated but never relaunched.
+        if (!OperatingSystem.IsWindows()) return;
+        var (current, staged, status) = Setup();
+
+        RunScript(SelfUpdateLauncher.BuildWindowsScript(current, staged, DeadPid(), [], status, 2, 2));
+
+        Assert.Equal("[]", WaitForRelaunch());
+        Assert.Contains("relaunched", File.ReadAllText(Path.Combine(status, SelfUpdateLauncher.HelperLogFileName)));
+    }
+
+    [Fact]
+    public void Swap_RelaunchesWithTheOriginalArguments()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (current, staged, status) = Setup();
+
+        RunScript(SelfUpdateLauncher.BuildWindowsScript(current, staged, DeadPid(), ["--profile", "test 2"], status,
+            2, 2));
+
+        Assert.Equal("[--profile \"test 2\"]", WaitForRelaunch());
+    }
+
+    [Fact]
+    public void Swap_InstallsTheNativeLibrariesShippedNextToTheExecutable()
+    {
+        // The release zip carries bass*.dll next to the executable; only the executable used to be installed.
+        if (!OperatingSystem.IsWindows()) return;
+        var (current, staged, status) = Setup();
+        File.WriteAllText(Path.Combine(_dir, "bass.dll"), "old");
+        var stagedDir = Path.GetDirectoryName(staged)!;
+        File.WriteAllText(Path.Combine(stagedDir, "bass.dll"), "new");
+        File.WriteAllText(Path.Combine(stagedDir, "bassnew.dll"), "added");
+        File.WriteAllText(Path.Combine(stagedDir, "debug.pdb"), "symbols");
+
+        RunScript(SelfUpdateLauncher.BuildWindowsScript(current, staged, DeadPid(), [], status, 2, 2));
+
+        Assert.Contains("REM new", File.ReadAllText(current));
+        Assert.Equal("new", File.ReadAllText(Path.Combine(_dir, "bass.dll")));
+        Assert.Equal("added", File.ReadAllText(Path.Combine(_dir, "bassnew.dll")));
+        Assert.False(File.Exists(Path.Combine(_dir, "debug.pdb")));
     }
 }

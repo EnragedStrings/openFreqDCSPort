@@ -66,26 +66,49 @@ public static class SelfUpdateLauncher
         return others;
     }
 
+    /// <summary>Name of the helper script's log in the status directory: one line per step, so a failed swap or
+    /// relaunch can be diagnosed afterwards (the script itself runs hidden).</summary>
+    public const string HelperLogFileName = "update-helper.log";
+
     public static string BuildWindowsScript(string currentExePath, string stagedExePath, int waitForPid,
         IReadOnlyList<string> relaunchArgs, string statusDirectory, int exitGraceSeconds = ExitGraceSeconds,
         int copyRetrySeconds = CopyRetrySeconds)
     {
-        var argsLiteral = string.Join(", ", relaunchArgs.Select(a => "'" + a.Replace("'", "''") + "'"));
+        // Windows PowerShell joins -ArgumentList with spaces and no quoting: quote arguments that contain spaces.
+        var argsLiteral = string.Join(", ", relaunchArgs.Select(a =>
+            "'" + (a.Contains(' ') ? "\"" + a + "\"" : a).Replace("'", "''") + "'"));
 
         // Plain (non-interpolated) raw string + token replacement -- PowerShell's own {} braces
         // (try/catch) would otherwise collide with C# interpolated-string brace escaping.
+        // Everything in the staged folder is installed (the release zip carries the native audio DLLs next to the
+        // executable), the executable last. The relaunch must not pass an empty -ArgumentList: Windows PowerShell
+        // rejects it, which used to leave the app closed after every update started without arguments.
         const string template = """
+            $log = ''
+            if ('__STATUS__' -ne '') { $log = Join-Path '__STATUS__' '__LOG__' }
+            function Write-Step($m) {
+                if ($log -ne '') { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + ' ' + $m) -ErrorAction SilentlyContinue }
+            }
+            if ($log -ne '') { Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue }
+            Write-Step 'waiting for process __PID__'
             $p = Get-Process -Id __PID__ -ErrorAction SilentlyContinue
             if ($p -and -not $p.WaitForExit(__GRACE_MS__)) {
+                Write-Step 'process still running after the grace period: ending it'
                 Stop-Process -Id __PID__ -Force -ErrorAction SilentlyContinue
                 Start-Sleep -Seconds 1
             }
             Start-Sleep -Milliseconds 500
+            $stagedDir = Split-Path -Parent '__STAGED__'
+            $stagedName = Split-Path -Leaf '__STAGED__'
+            $appDir = Split-Path -Parent '__CURRENT__'
             $copied = $false
             $reason = ''
             $deadline = (Get-Date).AddSeconds(__RETRY_S__)
             while (-not $copied) {
                 try {
+                    Get-ChildItem -LiteralPath $stagedDir -File -ErrorAction Stop |
+                        Where-Object { $_.Name -ne $stagedName -and $_.Extension -ne '.pdb' } |
+                        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $appDir $_.Name) -Force -ErrorAction Stop }
                     Copy-Item -LiteralPath '__STAGED__' -Destination '__CURRENT__' -Force -ErrorAction Stop
                     $copied = $true
                 } catch {
@@ -94,12 +117,23 @@ public static class SelfUpdateLauncher
                     Start-Sleep -Milliseconds 500
                 }
             }
+            if ($copied) { Write-Step 'installed the update' } else { Write-Step ('could not install the update: ' + $reason) }
             if (-not $copied -and '__STATUS__' -ne '') {
                 Remove-Item -LiteralPath (Join-Path '__STATUS__' '__APPLIED__') -Force -ErrorAction SilentlyContinue
                 Set-Content -LiteralPath (Join-Path '__STATUS__' '__FAILED__') -Value $reason -Encoding UTF8
             }
-            Start-Process -FilePath '__CURRENT__' -ArgumentList @(__ARGS__)
-            Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force
+            $relaunchArgs = @(__ARGS__)
+            try {
+                if ($relaunchArgs.Count -gt 0) {
+                    Start-Process -FilePath '__CURRENT__' -WorkingDirectory $appDir -ArgumentList $relaunchArgs -ErrorAction Stop
+                } else {
+                    Start-Process -FilePath '__CURRENT__' -WorkingDirectory $appDir -ErrorAction Stop
+                }
+                Write-Step 'relaunched'
+            } catch {
+                Write-Step ('could not relaunch: ' + $_.Exception.Message)
+            }
+            Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
             """;
 
         return template
@@ -111,6 +145,7 @@ public static class SelfUpdateLauncher
             .Replace("__STATUS__", statusDirectory.Replace("'", "''"))
             .Replace("__APPLIED__", SelfUpdateStager.AppliedMarkerFileName)
             .Replace("__FAILED__", SelfUpdateStager.FailedMarkerFileName)
+            .Replace("__LOG__", HelperLogFileName)
             .Replace("__ARGS__", argsLiteral);
     }
 
@@ -147,28 +182,39 @@ public static class SelfUpdateLauncher
         var applied = SelfUpdateStager.AppliedMarkerFileName;
         var failed = SelfUpdateStager.FailedMarkerFileName;
 
-        var script = $"""
+        var script = $$"""
             #!/bin/bash
             n=0
-            while kill -0 {waitForPid} 2>/dev/null && [ $n -lt {grace} ]; do sleep 0.5; n=$((n+1)); done
-            kill -9 {waitForPid} 2>/dev/null
+            while kill -0 {{waitForPid}} 2>/dev/null && [ $n -lt {{grace}} ]; do sleep 0.5; n=$((n+1)); done
+            kill -9 {{waitForPid}} 2>/dev/null
             sleep 0.5
             err=$(mktemp)
             n=0
-            until cp -f '{staged}' '{current}' 2>"$err"; do
+            sdir=$(dirname '{{staged}}'); sname=$(basename '{{staged}}'); adir=$(dirname '{{current}}')
+            install_all() {
+                for f in "$sdir"/*; do
+                    [ -f "$f" ] || continue
+                    local fn; fn=$(basename "$f")
+                    [ "$fn" = "$sname" ] && continue
+                    case "$fn" in *.pdb) continue;; esac
+                    cp -f "$f" "$adir/$fn" || return 1
+                done
+                cp -f '{{staged}}' '{{current}}'
+            }
+            until install_all 2>"$err"; do
                 n=$((n+1))
-                if [ $n -ge {retry} ]; then
-                    if [ -n '{status}' ]; then
-                        rm -f '{status}/{applied}'
-                        cp "$err" '{status}/{failed}'
+                if [ $n -ge {{retry}} ]; then
+                    if [ -n '{{status}}' ]; then
+                        rm -f '{{status}}/{{applied}}'
+                        cp "$err" '{{status}}/{{failed}}'
                     fi
                     break
                 fi
                 sleep 0.5
             done
             rm -f "$err"
-            chmod +x '{current}'
-            nohup '{current}' {argsLiteral} >/dev/null 2>&1 &
+            chmod +x '{{current}}'
+            nohup '{{current}}' {{argsLiteral}} >/dev/null 2>&1 &
             rm -- "$0"
             """;
 
